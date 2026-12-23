@@ -1,0 +1,45 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  site-check:
+    name: site-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The check reads the history to notice a removed policy.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Test the check
+        run: node --test tools/check-site.test.mjs
+      - name: Check the files
+        run: node tools/check-site.mjs
+      - name: Make a copy with another name
+        run: node tools/check-site.mjs --rename "Another Name" _renamed
+      - name: Build the site
+        uses: actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697 # v1.0.13
+        with:
+          source: ./
+          destination: ./_site
+      - name: Build the copy
+        uses: actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697 # v1.0.13
+        with:
+          source: ./_renamed
+          destination: ./_renamed_site
+      - name: Check the built site
+        run: node tools/check-site.mjs --built _site
+      - name: Check that the old name is gone from the copy
+        run: node tools/check-site.mjs --built _renamed_site --source _renamed --without-name-of .

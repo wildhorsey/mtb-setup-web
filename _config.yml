@@ -1,0 +1,5 @@
+# The only place where the name of the app is written. tools/check-site.mjs refuses it anywhere else.
+title: MTB Setup
+exclude:
+  - README.md
+  - tools

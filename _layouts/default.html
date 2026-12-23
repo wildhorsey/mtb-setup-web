@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{{ page.title }} - {{ site.title }}</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root { color-scheme: light dark; --page: #ffffff; --text: #1a1a1a; --line: #767676; --link: #0b57d0; --visited: #6b2fa0; }
+    @media (prefers-color-scheme: dark) {
+      :root { --page: #121212; --text: #ececec; --line: #8c8c8c; --link: #9cc0ff; --visited: #d3aef5; }
+    }
+    body { margin: 0 auto; padding: 1rem; max-width: 40rem; background: var(--page); color: var(--text); font: 100%/1.6 system-ui, sans-serif; overflow-wrap: break-word; }
+    h1, h2 { line-height: 1.25; }
+    a { color: var(--link); }
+    a:visited { color: var(--visited); }
+    table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+    th, td { border: 1px solid var(--line); padding: 0.4rem 0.6rem; text-align: left; vertical-align: top; min-width: 6rem; }
+  </style>
+</head>
+<body>
+  <main>
+{{ content }}
+  </main>
+</body>
+</html>
