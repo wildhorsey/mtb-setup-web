@@ -4,8 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { checkBuilt, checkSource, checkVersions, containsName, readName, renameCopy } from './check-site.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkBuilt, checkSource, checkVersions, containsName, isTestPage, readName, renameCopy } from './check-site.mjs';
 
 const script = fileURLToPath(new URL('./check-site.mjs', import.meta.url));
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -242,6 +242,178 @@ const built = (t, changes = {}) => site(t, {
   'privacy/index.md': null,
   'privacy/index.html': PAGE,
   ...changes,
+});
+
+const TEST_PAGE = [
+  '---', 'layout: default', 'title: Test page', 'test_page: true', '---',
+  '# Test page', '',
+  '**This is a test page. It is not the privacy policy.**', '',
+  '## Lorem ipsum', '',
+  `${'Lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(5).trim()}`, '',
+].join('\n');
+const NOINDEX = '<meta name="robots" content="noindex">';
+const testSite = (t, page = TEST_PAGE, changes = {}) => site(t, {
+  '_layouts/default.html': `{% if page.test_page %}${NOINDEX}{% endif %}${GOOD['_layouts/default.html']}`,
+  'privacy/index.md': page,
+  ...changes,
+});
+// What a half-finished policy looks like: the draft on its way to approval.
+const DRAFT = policy('Questions: [OWNER 3: contact address]. Kept for [OWNER 7: period].');
+
+test('accepts the test page, also with Windows line endings, and says what it is', (t) => {
+  for (const page of [TEST_PAGE, TEST_PAGE.replaceAll('\n', '\r\n')]) {
+    const result = run(testSite(t, page));
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /is the test page\. There is no privacy policy yet/);
+  }
+});
+
+test('refuses everything that only resembles the test page', (t) => {
+  for (const page of [
+    `${TEST_PAGE}We keep your data for a year.\n`,
+    `${TEST_PAGE}Lorem ipsum [OWNER 3: contact address]\n`,
+    `${TEST_PAGE}Lorem ipsum someone@example.invalid\n`,
+    `${TEST_PAGE}<!-- lorem -->\n`,
+    TEST_PAGE.replace('It is not the privacy policy.', 'It is the privacy policy.'),
+    TEST_PAGE.replace('title: Test page', 'title: Privacy policy'),
+    TEST_PAGE.replace('test_page: true\n', ''),
+    policy('Lorem ipsum dolor sit amet.'),
+    DRAFT.replace('layout: default', 'layout: default\ntest_page: true'),
+  ]) {
+    assert.equal(isTestPage(page), false, page);
+    const result = run(testSite(t, page), '--draft');
+    assert.equal(result.status, 1, page);
+    assert.match(result.stderr, /not exactly the test page/, page);
+  }
+});
+
+test('still refuses the draft policy and its placeholders', (t) => {
+  const result = run(testSite(t, DRAFT));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /2 open placeholders/);
+});
+
+test('requires the line that keeps the test page out of search engines', (t) => {
+  const folder = testSite(t, TEST_PAGE, { '_layouts/default.html': GOOD['_layouts/default.html'] });
+  assert.match(checkSource(folder).errors.join(), /out of search engines/);
+});
+
+test('lets the policy replace the test page, but not the other way round', (t) => {
+  const folder = testSite(t);
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: folder, stdio: 'pipe' });
+  const commit = (page) => {
+    write(folder, { 'privacy/index.md': page });
+    git('add', '-A');
+    git('commit', '-qm', 'page');
+  };
+  git('init', '-q');
+  commit(TEST_PAGE);
+  assert.deepEqual(checkSource(folder).errors, []);
+  commit(GOOD['privacy/index.md']);
+  assert.deepEqual(checkSource(folder).errors, []);
+  write(folder, { 'privacy/index.md': TEST_PAGE });
+  assert.match(checkSource(folder).errors.join(), /cannot replace a policy/);
+});
+
+function repository(t, page) {
+  const folder = testSite(t, page);
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: folder, stdio: 'pipe' });
+  const commit = (files) => {
+    write(folder, files);
+    git('add', '-A');
+    git('commit', '-qm', 'change');
+  };
+  git('init', '-q', '-b', 'main');
+  commit({});
+  return { folder, git, commit };
+}
+
+test('refuses a committed test page that replaced a policy', (t) => {
+  const { folder, commit } = repository(t, GOOD['privacy/index.md']);
+  commit({ 'privacy/index.md': TEST_PAGE });
+  assert.match(checkSource(folder).errors.join(), /cannot replace a policy/);
+});
+
+test('refuses a test page that replaced a policy through a merge', (t) => {
+  const { folder, git, commit } = repository(t, GOOD['privacy/index.md']);
+  git('switch', '-qc', 'change');
+  commit({ 'privacy/index.md': TEST_PAGE });
+  git('switch', '-q', 'main');
+  commit({ 'other.md': 'Another change.' });
+  git('merge', '-q', '--no-ff', 'change', '-m', 'merge');
+  assert.match(checkSource(folder).errors.join(), /cannot replace a policy/);
+});
+
+test('finds a policy that a merge dropped for the older test page', (t) => {
+  const { folder, git, commit } = repository(t, TEST_PAGE);
+  git('switch', '-qc', 'change');
+  commit({ 'other.md': 'Another change.' });
+  git('switch', '-q', 'main');
+  commit({ 'privacy/index.md': GOOD['privacy/index.md'] });
+  git('merge', '-q', '--no-ff', '--no-commit', 'change');
+  git('checkout', 'change', '--', 'privacy/index.md');
+  git('commit', '-qm', 'merge');
+  assert.match(checkSource(folder).errors.join(), /cannot replace a policy/);
+});
+
+test('refuses to judge a test page or a removal without the full history', (t) => {
+  const { folder, commit } = repository(t, GOOD['privacy/index.md']);
+  commit({ 'privacy/index.md': TEST_PAGE });
+  const clone = () => {
+    const target = mkdtempSync(join(tmpdir(), 'check-site-'));
+    t.after(() => rmSync(target, { recursive: true, force: true }));
+    execFileSync('git', ['clone', '-q', '--depth', '1', pathToFileURL(folder).href, target], { stdio: 'pipe' });
+    return target;
+  };
+  assert.match(checkSource(clone()).errors.join(), /full history/);
+  rmSync(join(folder, 'privacy'), { recursive: true });
+  commit({});
+  assert.match(checkSource(clone()).errors.join(), /full history/);
+});
+
+test('the workflow checks out the full history', () => {
+  assert.match(readFileSync(join(root, '.github/workflows/check.yml'), 'utf8'), /^ +fetch-depth: 0$/m);
+});
+
+test('refuses a single leftover sentence of filler', (t) => {
+  for (const sentence of [
+    'Consectetur adipiscing elit.',
+    'Excepteur sint occaecat cupidatat.',
+    'Duis aute irure dolor.',
+    'Ut enim ad minim veniam.',
+    'Sed do eiusmod tempor.',
+  ]) {
+    assert.match(checkSource(site(t, { 'privacy/index.md': policy(sentence) })).errors.join(), /filler text/, sentence);
+    assert.match(checkBuilt(built(t, { 'privacy/index.html': `${PAGE}<p>${sentence}</p>` }), site(t)).join(), /test page/, sentence);
+  }
+});
+
+test('refuses filler text or test_page on every other published page', (t) => {
+  for (const [file, content] of [
+    ['about/index.md', 'Lorem ipsum dolor sit amet.'],
+    ['about/index.md', '---\ntest_page: true\n---\nText.'],
+    ['_config.yml', `${GOOD['_config.yml']}defaults:\n  - values:\n      test_page: true\n`],
+    ['_layouts/default.html', `${GOOD['_layouts/default.html']}<p>consectetur</p>`],
+    ['app/versions.json', '{"schema": 1, "android": {"message": "Dolor sit amet"}}'],
+  ]) {
+    assert.match(checkSource(site(t, { [file]: content })).errors.join(), /filler text/, `${file} ${content}`);
+  }
+});
+
+test('does not take ordinary text for filler', (t) => {
+  const text = 'We do not sell data in the EU, et cetera. Ask us via a non profit ad, id or magna.';
+  assert.deepEqual(checkSource(site(t, { 'privacy/index.md': policy(text), 'README.md': 'Lorem ipsum is filler.' })).errors, []);
+});
+
+const BUILT_TEST = `${NOINDEX}${PAGE}<p><strong>This is a test page. It is not the privacy policy.</strong></p>`;
+
+test('checks the built test page', (t) => {
+  const source = testSite(t);
+  assert.deepEqual(checkBuilt(built(t, { 'privacy/index.html': BUILT_TEST }), source), []);
+  assert.match(checkBuilt(built(t), source).join(), /out of search engines.*test page/);
+  for (const page of [`${NOINDEX}${PAGE}`, `${PAGE}<p>Lorem ipsum</p>`, BUILT_TEST]) {
+    assert.match(checkBuilt(built(t, { 'privacy/index.html': page }), site(t)).join(), /parts of the test page/, page);
+  }
 });
 
 test('accepts a good build', (t) => {

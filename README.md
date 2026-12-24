@@ -34,6 +34,16 @@ Released apps read this file for years, so fields are only ever added, together 
 
 **To undo a change:** revert its pull request (the Revert button), get the check to pass and merge. To remove all limits, set `"android"` and `"ios"` to `{}`. A change takes about 10 minutes to reach riders because of caching.
 
+## The test page
+
+For now `privacy/index.md` is a test page, not the privacy policy. It tests the address, and search engines are asked not to index it. The check accepts it only as it is: the fixed header and notice, then lorem ipsum.
+
+**Keep the fixed header and notice exactly as they are.** The check reads the whole history, and an older version of the page with other wording would count as a policy, after which the test page is refused.
+
+When the real policy replaces the page, replace the whole of `privacy/index.md`. Nothing else has to change: the policy has no `test_page` line and no lorem ipsum, so every rule applies to it, and it has no `noindex`. Once a policy is in the history, the test page is refused.
+
+The exception can be removed afterwards: the test page rules in `tools/check-site.mjs` and their tests, the `page.test_page` line in `_layouts/default.html` and this section.
+
 ## Checks
 
 ```
@@ -50,6 +60,8 @@ The job `site-check` runs the tests, the strict check and two builds of the site
 - an open placeholder `[OWNER n: ...]` in a published file, also with small typing errors, and `TODO` notes
 - a policy without its main heading and real text
 - a policy that was removed after it was added
+- filler text or `test_page` in any published file other than the exact test page. Filler words that are also English, such as `in` or `non`, are not counted
+- the test page in place of a policy that is anywhere in the history. A shallow copy of the repository is refused when the history is needed
 
 The check prints the limits that the version file sets. Read them before you approve a change.
 

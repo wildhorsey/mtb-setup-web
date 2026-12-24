@@ -26,6 +26,32 @@ const MARKERS = [
   /\(\s*(?:owner|todo)\s*:[^)\n]*/gi,
 ];
 
+// The one page that may stand at the policy's address without being a policy. It is accepted only when it is
+// exactly this header and notice followed by filler words, so that no policy, finished or not, can pass as it.
+const TEST_PAGE_START = [
+  '---', 'layout: default', 'title: Test page', 'test_page: true', '---',
+  '# Test page', '',
+  '**This is a test page. It is not the privacy policy.**', '',
+].join('\n');
+const TEST_NOTICE = 'This is a test page. It is not the privacy policy.';
+const NOINDEX = '<meta name="robots" content="noindex">';
+const NOINDEX_LINE = `{% if page.test_page %}${NOINDEX}{% endif %}`;
+const FILLER_WORDS = new Set((
+  'ad adipiscing aliqua aliquip amet anim aute cillum commodo consectetur consequat culpa cupidatat deserunt do dolor '
+  + 'dolore duis ea eiusmod elit enim esse est et eu ex excepteur exercitation fugiat id in incididunt ipsum irure '
+  + 'labore laboris laborum lorem magna minim mollit nisi non nostrud nulla occaecat officia pariatur proident qui quis '
+  + 'reprehenderit sed sint sit sunt tempor ullamco ut velit veniam voluptate'
+).split(' '));
+// Filler words that are also used in ordinary English, so that one of them alone proves nothing.
+const ORDINARY_WORDS = new Set(['ad', 'anim', 'culpa', 'do', 'ea', 'est', 'et', 'eu', 'ex', 'id', 'in', 'magna',
+  'minim', 'non', 'qui', 'quis', 'sit', 'sunt', 'ut']);
+// Any other one of these words is a leftover of the test page.
+const FILLER = new RegExp(`\\b(?:${[...FILLER_WORDS].filter((word) => !ORDINARY_WORDS.has(word)).join('|')})\\b`, 'i');
+// Also indented, where _config.yml could give every page the mark.
+const TEST_MARK = /\btest_page\s*:/;
+
+const NEEDS_HISTORY = `the full history is needed to check ${POLICY}: this copy is shallow`;
+
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /** Names written twice in one object. Expects text that is already known to be valid JSON. */
@@ -126,14 +152,30 @@ function listFiles(root, folder = root) {
   });
 }
 
-function policyWasCommitted(root) {
-  if (!existsSync(join(root, '.git'))) return false;
+export function isTestPage(text) {
+  const page = text.replace(/\r/g, '');
+  if (!page.startsWith(TEST_PAGE_START)) return false;
+  return page.slice(TEST_PAGE_START.length).split('\n').every((line) => line === ''
+    || (/^(?:## )?[A-Za-z][A-Za-z ,.]*$/.test(line)
+      && line.toLowerCase().match(/[a-z]+/g).every((word) => FILLER_WORDS.has(word))));
+}
+
+/** The commits of the current branch that changed the policy's address. */
+function policyHistory(root) {
+  if (!existsSync(join(root, '.git'))) return [];
   const git = (...args) => spawnSync('git', args, { cwd: root, encoding: 'utf8' });
   // A repository without commits has no history to read.
-  if (git('rev-parse', '--verify', '--quiet', 'HEAD').status === 1) return false;
-  const log = git('log', '-1', '--format=%H', 'HEAD', '--', POLICY);
+  if (git('rev-parse', '--verify', '--quiet', 'HEAD').status === 1) return [];
+  // A shallow copy lacks earlier commits, so it cannot show that there never was a policy.
+  if (git('rev-parse', '--is-shallow-repository').stdout.trim() !== 'false') return null;
+  // Every commit that changed the file, also on the branches that merges would otherwise hide.
+  const log = git('log', '--full-history', '--format=%H', 'HEAD', '--', POLICY);
   if (log.status !== 0) throw new Error(`cannot read the history: ${log.stderr}`);
-  return log.stdout.trim() !== '';
+  return log.stdout.split('\n').filter(Boolean).map((commit) => {
+    const shown = git('show', `${commit}:${POLICY}`);
+    // A commit that removed the file has no content to show.
+    return shown.status === 0 ? shown.stdout : null;
+  });
 }
 
 /** The markers in a text, each counted once. */
@@ -204,6 +246,9 @@ export function checkSource(root) {
     }
     // README and tools are not published, and they have to be able to talk about the marker.
     if (file === 'README.md' || file.startsWith('tools/')) continue;
+    if ((TEST_MARK.test(text) || FILLER.test(text)) && !(file === POLICY && isTestPage(text))) {
+      errors.push(`${file} has filler text or "test_page", but is not exactly the test page`);
+    }
     for (const match of findMarkers(text)) {
       const line = text.slice(0, match.index).split('\n').length;
       placeholders.push(`${file}:${line} ${match[0].replace(/\s+/g, ' ')}`);
@@ -211,10 +256,24 @@ export function checkSource(root) {
   }
 
   if (!files.includes(POLICY)) {
-    if (policyWasCommitted(root)) errors.push(`${POLICY} was removed, and the app links to it`);
+    const history = policyHistory(root);
+    if (history === null) errors.push(NEEDS_HISTORY);
+    else if (history.length > 0) errors.push(`${POLICY} was removed, and the app links to it`);
     else notes.push('there is no privacy policy yet');
-  } else if (!isPolicySource(readFileSync(join(root, POLICY), 'utf8'))) {
-    errors.push(`${POLICY} needs its main heading and the text of the policy`);
+  } else {
+    const text = readFileSync(join(root, POLICY), 'utf8');
+    if (!isPolicySource(text)) errors.push(`${POLICY} needs its main heading and the text of the policy`);
+    if (isTestPage(text)) {
+      notes.push(`${POLICY} is the test page. There is no privacy policy yet`);
+      if (files.includes(LAYOUT) && !readFileSync(join(root, LAYOUT), 'utf8').includes(NOINDEX_LINE)) {
+        errors.push(`${LAYOUT} must keep the test page out of search engines`);
+      }
+      const history = policyHistory(root);
+      if (history === null) errors.push(NEEDS_HISTORY);
+      else if (history.some((earlier) => earlier !== null && !isTestPage(earlier))) {
+        errors.push(`${POLICY}: the test page cannot replace a policy`);
+      }
+    }
   }
   return { errors, placeholders, notes, limits };
 }
@@ -241,6 +300,12 @@ export function checkBuilt(built, source, oldName) {
       if (!name || !page.includes(name)) errors.push('privacy/index.html does not show the name');
       if (!isPolicyPage(page)) errors.push('privacy/index.html needs its main heading and the text of the policy');
       if (!page.includes('name="viewport"')) errors.push('privacy/index.html does not use the site layout');
+      if (isTestPage(readFileSync(join(source, POLICY), 'utf8'))) {
+        if (!page.includes(NOINDEX)) errors.push('privacy/index.html must keep the test page out of search engines');
+        if (!page.includes(TEST_NOTICE)) errors.push('privacy/index.html does not say that it is a test page');
+      } else if (page.includes(NOINDEX) || page.includes(TEST_NOTICE) || FILLER.test(page)) {
+        errors.push('privacy/index.html has parts of the test page');
+      }
       if (/\{\{|\{%/.test(page)) errors.push('privacy/index.html has template code left');
       if (/<script|<iframe|<img|@import|url\(|rel="stylesheet"/i.test(page)) {
         errors.push('privacy/index.html loads something besides the page');
